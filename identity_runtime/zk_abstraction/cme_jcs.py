@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Iterable, Mapping, Optional, Tuple
 
 import rfc8785
 
@@ -122,6 +122,15 @@ def validate_profile_context(p: Any) -> Optional[ProfileContext]:
     return ProfileContext(identifier=ident, version=ver)
 
 
+def _mangle_slot_name(cls: type, slot_name: str) -> str:
+    """Apply Python private-attribute name mangling for __name slots."""
+    if slot_name.startswith("__") and not slot_name.endswith("__"):
+        stripped = cls.__name__.lstrip("_")
+        if stripped:
+            return f"_{stripped}{slot_name}"
+    return slot_name
+
+
 def _collect_instance_attr_names(operand: Any) -> frozenset:
     """
     Complete observed attribute name set for U3a unknown-field inspection.
@@ -129,7 +138,7 @@ def _collect_instance_attr_names(operand: Any) -> frozenset:
     Union of:
       - dataclass field names (including subclass fields)
       - instance __dict__ keys (covers dynamically attached attrs when permitted)
-      - slot names present on the instance
+      - bound slot names across the complete MRO of type(operand)
     Process-local exclusions are applied by the caller.
     """
     names: set[str] = set()
@@ -138,19 +147,32 @@ def _collect_instance_attr_names(operand: Any) -> frozenset:
     inst_dict = getattr(operand, "__dict__", None)
     if isinstance(inst_dict, dict):
         names.update(inst_dict.keys())
-    # Slots (tuple or flattened from bases)
-    slots = getattr(type(operand), "__slots__", None)
-    if slots is not None:
+    operand_type = type(operand)
+    for cls in operand_type.__mro__:
+        slots = cls.__dict__.get("__slots__")
+        if slots is None:
+            continue
         if isinstance(slots, str):
-            slot_iter = (slots,)
+            slot_iter: Iterable[Any] = (slots,)
+        elif isinstance(slots, Iterable) and not isinstance(slots, (bytes, bytearray)):
+            slot_iter = slots
         else:
-            slot_iter = tuple(slots)
+            continue
         for s in slot_iter:
-            if s.startswith("__") and s.endswith("__"):
+            if not isinstance(s, str) or not s:
                 continue
-            # strip name-mangling prefix forms are rare; keep simple
-            if hasattr(operand, s):
-                names.add(s)
+            if s in ("__dict__", "__weakref__"):
+                continue
+            attr_name = _mangle_slot_name(cls, s)
+            descr = cls.__dict__.get(attr_name)
+            if descr is not None:
+                try:
+                    descr.__get__(operand, operand_type)
+                except AttributeError:
+                    continue
+                names.add(attr_name)
+            elif hasattr(operand, attr_name):
+                names.add(attr_name)
     return frozenset(names)
 
 

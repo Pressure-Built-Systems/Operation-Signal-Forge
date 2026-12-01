@@ -370,6 +370,98 @@ class TestUnknownFieldInspection(unittest.TestCase):
         self.assertTrue(hasattr(a, "rogue_dyn"))
         self.assertEqual(cme(P, a, b), CmeOutcome.INDETERMINATE)
 
+    def test_inherited_mixin_slot_shadowed_by_empty_slots_indeterminate(self) -> None:
+        """
+        Regression: inherited __slots__ on a mixin shadowed by Mid.__slots__ = ()
+        must still be detected by U3a across the full MRO → INDETERMINATE.
+        """
+        from identity_runtime.zk_abstraction import event_store as es
+
+        class SlotOnlyMixin:
+            __slots__ = ("rogue_slot",)
+
+        class Mid(TrustedEvidenceView):
+            __slots__ = ()
+
+        class Sub2(Mid, SlotOnlyMixin):
+            pass
+
+        base = _genuine_view()
+        sub = Sub2(
+            verification_event_id=base.verification_event_id,
+            verification_finalized_at=base.verification_finalized_at,
+            verification_outcome=base.verification_outcome,
+            protocol_id=base.protocol_id,
+            protocol_version=base.protocol_version,
+            scheme_id=base.scheme_id,
+            scheme_version=base.scheme_version,
+            policy_version=base.policy_version,
+            record_schema_version=base.record_schema_version,
+            recording_boundary_id=base.recording_boundary_id,
+            integrity_material=dict(base.integrity_material),
+        )
+        object.__setattr__(sub, "_capability", es._VIEW_CAPABILITY)
+        object.__setattr__(sub, "rogue_slot", "hidden")
+        self.assertTrue(TrustedEvidenceView.is_trusted_view.fget(sub))
+        self.assertEqual(cme(P, sub, base), CmeOutcome.INDETERMINATE)
+
+    def test_inherited_slot_unbound_and_private_mangled_and_string_slots(self) -> None:
+        """
+        Verify unbound inherited slots do not taint EQUAL, while string __slots__
+        and private-mangled __slots__ bound on the operand yield INDETERMINATE.
+        """
+        from identity_runtime.zk_abstraction import event_store as es
+
+        class UnboundMixin:
+            __slots__ = ("unbound_extra",)
+
+        class PrivateMixin:
+            __slots__ = ("__secret_slot",)
+
+        class StringSlotMixin:
+            __slots__ = "single_slot"
+
+        class Mid(TrustedEvidenceView):
+            __slots__ = ()
+
+        class SubUnbound(Mid, UnboundMixin):
+            pass
+
+        class SubPrivate(Mid, PrivateMixin):
+            pass
+
+        class SubString(Mid, StringSlotMixin):
+            pass
+
+        def _make(cls: type[TrustedEvidenceView], base: TrustedEvidenceView) -> TrustedEvidenceView:
+            obj = cls(
+                verification_event_id=base.verification_event_id,
+                verification_finalized_at=base.verification_finalized_at,
+                verification_outcome=base.verification_outcome,
+                protocol_id=base.protocol_id,
+                protocol_version=base.protocol_version,
+                scheme_id=base.scheme_id,
+                scheme_version=base.scheme_version,
+                policy_version=base.policy_version,
+                record_schema_version=base.record_schema_version,
+                recording_boundary_id=base.recording_boundary_id,
+                integrity_material=dict(base.integrity_material),
+            )
+            object.__setattr__(obj, "_capability", es._VIEW_CAPABILITY)
+            return obj
+
+        base = _genuine_view()
+        sub_unbound = _make(SubUnbound, base)
+        self.assertEqual(cme(P, sub_unbound, base), CmeOutcome.EQUAL)
+
+        sub_priv = _make(SubPrivate, base)
+        object.__setattr__(sub_priv, "_PrivateMixin__secret_slot", "secret")
+        self.assertEqual(cme(P, sub_priv, base), CmeOutcome.INDETERMINATE)
+
+        sub_str = _make(SubString, base)
+        object.__setattr__(sub_str, "single_slot", "hidden")
+        self.assertEqual(cme(P, sub_str, base), CmeOutcome.INDETERMINATE)
+
 
 class TestOptionalProfileAssertions(unittest.TestCase):
     """Optional assertion attrs are recognized non-domain metadata; not projected."""
