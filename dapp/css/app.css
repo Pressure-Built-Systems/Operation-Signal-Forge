@@ -28,6 +28,10 @@ body {
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
+/* Author display:flex would otherwise override the HTML hidden attribute */
+.topbar[hidden] {
+  display: none !important;
+}
 .brand { font-weight: 700; letter-spacing: 0.02em; }
 .badge {
   font-size: 0.7rem;
