@@ -311,10 +311,13 @@ class AuthPresentIntegrationTests(unittest.TestCase):
         cred, proof, ch, _ = self._make_valid_presentation()
         bad_proof = copy.deepcopy(proof)
         sig = bad_proof.get("signature") or ""
-        # Flip last character within base64url alphabet when possible.
-        if sig:
-            last = sig[-1]
-            bad_proof["signature"] = sig[:-1] + ("A" if last != "A" else "B")
+        # Force a cryptographically distinct payload (single-char base64url
+        # flips can be insufficient when padding/alphabet edge cases align).
+        if len(sig) >= 8:
+            bad_proof["signature"] = ("A" * 8) + sig[8:]
+        else:
+            bad_proof["signature"] = "AAAAAAAAAAA"
+        self.assertNotEqual(bad_proof.get("signature"), sig)
         token, ctx, err = login_with_presentation(
             credential=cred, proof=bad_proof, challenge=ch
         )
