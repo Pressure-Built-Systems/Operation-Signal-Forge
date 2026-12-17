@@ -1,4 +1,12 @@
-"""DApp API with server-side AuthZ. Capability Layer gets AuthZContext only."""
+"""DApp API with server-side AuthZ. Capability Layer gets AuthZContext only.
+
+Auth paths:
+  POST /auth/challenge          — issue presentation challenge
+  POST /auth/present            — verify VC + subject binding → session
+  POST /auth/dev/build-presentation — engineering holder helper (fixture sign)
+  POST /auth/login              — legacy mock password (non-production)
+  POST /auth/logout
+"""
 
 from __future__ import annotations
 
@@ -13,9 +21,13 @@ sys.path.insert(0, str(ROOT))
 
 from capability_layer import CapabilityLayer
 from capability_layer.adapters import InMemoryDetectionReader
+from dapp_api.runtime_profile import allow_dev_holder, public_auth_config
 from dapp_api.authz import (
     authorize_capability,
+    build_dev_presentation,
+    issue_login_challenge,
     login as auth_login,
+    login_with_presentation,
     logout as auth_logout,
     resolve_token,
 )
@@ -46,10 +58,16 @@ CAPABILITY_ROUTES = {
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers", "Content-Type, Authorization"
         )
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/auth/config":
+            return self._json(200, public_auth_config())
+        return self._json(404, {"error": "not found"})
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -59,6 +77,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         body = self._read_json()
+        if path == "/auth/challenge":
+            return self._handle_challenge(body)
+        if path == "/auth/present":
+            return self._handle_present(body)
+        if path == "/auth/dev/build-presentation":
+            return self._handle_dev_build_presentation(body)
         if path == "/auth/login":
             return self._handle_login(body)
         if path == "/auth/logout":
@@ -68,13 +92,73 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_capability(cap, body)
         return self._json(404, {"error": "not found"})
 
+    def _handle_challenge(self, body):
+        try:
+            ttl = int(body.get("ttl_seconds") or 300)
+        except (TypeError, ValueError):
+            ttl = 300
+        ttl = max(30, min(ttl, 600))
+        try:
+            challenge = issue_login_challenge(ttl_seconds=ttl)
+        except Exception as e:
+            return self._json(500, {"error": f"challenge_failed:{type(e).__name__}"})
+        return self._json(200, {"challenge": challenge})
+
+    def _handle_present(self, body):
+        credential = body.get("credential")
+        proof = body.get("proof")
+        challenge = body.get("challenge")
+        token, ctx, err = login_with_presentation(
+            credential=credential if isinstance(credential, dict) else {},
+            proof=proof if isinstance(proof, dict) else {},
+            challenge=challenge if isinstance(challenge, dict) else None,
+        )
+        if err:
+            return self._json(401, {"error": err})
+        return self._json(
+            200,
+            {
+                "token": token,
+                "authz": ctx.to_dict(),
+                "auth_method": "credential_presentation",
+            },
+        )
+
+    def _handle_dev_build_presentation(self, body):
+        """Engineering fixture signer — not a production wallet."""
+        if not allow_dev_holder():
+            return self._json(403, {"error": "dev_holder_disabled"})
+        role = body.get("role") or ""
+        challenge = body.get("challenge")
+        if not isinstance(challenge, dict):
+            return self._json(400, {"error": "challenge_required"})
+        credential, proof, err = build_dev_presentation(role, challenge)
+        if err:
+            return self._json(400, {"error": err})
+        return self._json(
+            200,
+            {
+                "credential": credential,
+                "proof": proof,
+                "engineering_only": True,
+                "note": "Signed with dev subject PEM; not a wallet presentation.",
+            },
+        )
+
     def _handle_login(self, body):
         token, ctx, err = auth_login(
             body.get("email", ""), body.get("password", "")
         )
         if err:
             return self._json(401, {"error": err})
-        return self._json(200, {"token": token, "authz": ctx.to_dict()})
+        return self._json(
+            200,
+            {
+                "token": token,
+                "authz": ctx.to_dict(),
+                "auth_method": "password_legacy",
+            },
+        )
 
     def _handle_logout(self):
         token = self._bearer_token()
@@ -116,6 +200,7 @@ class Handler(BaseHTTPRequestHandler):
             "role": ctx.role,
             "capability": capability,
             "decision": "allow",
+            "assurance": ctx.assurance,
         }
         return self._json(200, payload)
 
@@ -148,7 +233,22 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     host, port = "127.0.0.1", 8787
-    print("DApp API (AuthZ enforced) http://%s:%s" % (host, port))
+    from dapp_api.runtime_profile import get_profile_name, public_auth_config
+    from dapp_api.authz import ensure_dev_subject_dids
+
+    cfg = public_auth_config()
+    # Engineering browser-local holder resolves subject DIDs during /auth/present.
+    # Seed fixture subject DID documents when the dev holder path is enabled so
+    # the WebCrypto client path does not depend on a prior /auth/dev/* call.
+    if cfg.get("allow_dev_holder"):
+        try:
+            ensure_dev_subject_dids()
+        except Exception as e:
+            print("warn: ensure_dev_subject_dids failed: %s" % e)
+
+    print("DApp API (presentation auth + AuthZ) http://%s:%s" % (host, port))
+    print("runtime profile: %s  mock_password=%s  dev_holder=%s" % (
+        cfg["profile"], cfg["allow_mock_password"], cfg["allow_dev_holder"]))
     HTTPServer((host, port), Handler).serve_forever()
 
 

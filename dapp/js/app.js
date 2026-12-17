@@ -27,14 +27,38 @@ const main = document.getElementById("main");
 const topbar = document.getElementById("topbar");
 const userLabel = document.getElementById("user-label");
 
-document.getElementById("btn-logout")?.addEventListener("click", () => {
-  logout();
-  location.hash = "#/login";
+function performLogout(ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  // Belt-and-suspenders: clear session key here as well as inside logout().
+  try {
+    localStorage.removeItem("sf_dapp_session");
+  } catch {
+    /* ignore */
+  }
+  void logout();
+  if (location.hash !== "#/login") {
+    location.hash = "#/login";
+  }
   route();
+}
+
+// Direct bind + delegation so the control stays live if the node is re-rendered.
+document.getElementById("btn-logout")?.addEventListener("click", performLogout);
+document.addEventListener("click", (ev) => {
+  const t = ev.target;
+  if (!(t instanceof Element)) return;
+  if (t.id === "btn-logout" || t.closest("#btn-logout")) {
+    performLogout(ev);
+  }
 });
 
 function parseHash() {
-  const raw = location.hash.replace(/^#\/?/, "") || "dashboard";
+  // Empty hash: prefer login when unauthenticated, dashboard when authenticated.
+  const fallback = isLoggedIn() ? "dashboard" : "login";
+  const raw = location.hash.replace(/^#\/?/, "") || fallback;
   const [path, qs] = raw.split("?");
   const params = Object.fromEntries(new URLSearchParams(qs || ""));
   return { path, params };
@@ -58,12 +82,22 @@ export function route() {
   const { path, params } = parseHash();
   const loggedIn = isLoggedIn();
 
+  // Unauthenticated users always land on Sign in (hash + render).
   if (!loggedIn && path !== "login") {
-    location.hash = "#/login";
+    if (location.hash !== "#/login") {
+      location.hash = "#/login";
+    }
+  }
+
+  // Authenticated users hitting /login go to dashboard.
+  if (loggedIn && path === "login") {
+    if (location.hash !== "#/dashboard") {
+      location.hash = "#/dashboard";
+    }
   }
 
   const session = getSession();
-  if (session) {
+  if (session && loggedIn) {
     topbar.hidden = false;
     const role = session.role || "—";
     const scopesStr = formatScopes(session.scopes);
@@ -78,14 +112,11 @@ export function route() {
   }
 
   const effective = !loggedIn ? "login" : path === "login" ? "dashboard" : path;
-  if (loggedIn && path === "login") {
-    location.hash = "#/dashboard";
-  }
 
   setActiveNav(effective === "login" ? "" : effective);
 
   const map = {
-    login: () => renderLogin(main),
+    login: () => { void renderLogin(main); },
     dashboard: () => renderDashboard(main, session),
     investigations: () => renderInvestigations(main),
     brief: () => renderBrief(main, params),
@@ -94,7 +125,7 @@ export function route() {
     identity: () => renderIdentity(main, session),
   };
 
-  const fn = map[effective] || map.dashboard;
+  const fn = map[effective] || (loggedIn ? map.dashboard : map.login);
   fn();
 }
 
